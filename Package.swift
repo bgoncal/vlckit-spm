@@ -3,8 +3,8 @@
 import PackageDescription
 
 // Scripts/release.sh rewrites the two lines below. Do not edit them by hand.
-let binaryURL = "https://github.com/bgoncal/vlckit-spm/releases/download/3.7.400/VLCKit-all.xcframework.zip"
-let binaryChecksum = "510d3adc4b69cb0d507ce096edcf4d3d24e773eee19c2bce6554b91965c84472"
+let binaryURL = "https://github.com/bgoncal/vlckit-spm/releases/download/3.7.401/VLCKit-all.xcframework.zip"
+let binaryChecksum = "543d7bb10cfadc33f8399c95884d866f376e2a68b12c4e8946f889faaadc9493"
 
 let package = Package(
     name: "vlckit-spm",
