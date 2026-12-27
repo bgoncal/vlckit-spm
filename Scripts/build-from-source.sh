@@ -6,7 +6,7 @@
 #
 # A platform that is not named is filled in with VideoLAN's own unchanged binary, so the
 # package always covers iOS, tvOS and macOS. Patch only what needs patching: a full build of
-# one platform compiles libvlc and every library under it, and takes about an hour.
+# one platform compiles libvlc and every library under it, and takes about half an hour.
 #
 # What it does:
 #   1. Clones https://code.videolan.org/videolan/VLCKit.git at the tag in upstream.env.
@@ -17,8 +17,9 @@
 #   5. Joins the result with the official binaries of the other platforms.
 #
 # Environment:
-#   VLCKIT_WORK   where sources and build output go (default: .work in the repository).
-#   MAKE_JOBS     parallel compile jobs (default: VLCKit's own, cores + 1).
+#   VLCKIT_WORK          where sources and build output go (default: .work in the repository).
+#   VLCKIT_DERIVED_DATA  where Xcode keeps its intermediate files (default: $VLCKIT_WORK/DerivedData).
+#   MAKE_JOBS            parallel compile jobs (default: VLCKit's own, cores + 1).
 #
 # Publish the result with Scripts/release.sh.
 
@@ -44,6 +45,8 @@ read -r make_major make_minor <<< "$make_version"
     || die "$gnu_make is too old; GNU make 4.4+ is needed: brew upgrade make"
 mkdir -p "$WORK/tools"
 ln -sf "$gnu_make" "$WORK/tools/make"
+# Only make. Every other tool is built by libvlc at the version it pins; newer ones from
+# Homebrew break the build (AGENTS.md, "Building from source on a shared machine").
 export VLC_PATH="$WORK/tools${VLC_PATH:+:$VLC_PATH}"
 
 source_dir=$WORK/source/VLCKit
@@ -78,10 +81,13 @@ fi
 built=()
 for platform in "${platforms[@]}"; do
     case $platform in
-        tvos)  flags=-ft; name=TVVLCKit ;;
-        ios)   flags=-f;  name=MobileVLCKit ;;
-        macos) flags=-x;  name=VLCKit ;;
+        tvos)  flags=-ft; name=TVVLCKit;     target=$TVOS_DEPLOYMENT_TARGET ;;
+        ios)   flags=-f;  name=MobileVLCKit; target=$IOS_DEPLOYMENT_TARGET ;;
+        macos) flags=-x;  name=VLCKit;       target=$MACOS_DEPLOYMENT_TARGET ;;
     esac
+    # Both are read by VLCKit's script through patches/vlckit/0001.
+    export VLCKIT_DEPLOYMENT_TARGET=$target
+    export VLCKIT_DERIVED_DATA=${VLCKIT_DERIVED_DATA:-$WORK/DerivedData}
     say "Building $name from source (log: $WORK/build-$platform.log)"
     (cd "$source_dir" && rm -rf "build/$name.xcframework" && ./buildMobileVLCKit.sh "$flags") \
         > "$WORK/build-$platform.log" 2>&1 \

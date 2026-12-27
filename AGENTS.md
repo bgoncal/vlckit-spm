@@ -26,10 +26,15 @@ export VLCKIT_WORK=/Volumes/NMVe/Scratch/$(date +%F)-vlckit-<task>
 ```
 
 - Official packaging needs about 4 GB there. Delete the folder when the release is out.
-- A from-source build needs far more and an hour per platform. Keep its folder while a patch
-  is being worked on, because the libvlc checkout inside it is the slow part, then delete it.
-- `xcodebuild` on the package: `-derivedDataPath /Volumes/NMVe/Builds/vlckit-dd`
-  `-clonedSourcePackagesDirPath /Volumes/NMVe/Builds/vlckit-spm`.
+- A from-source build of one platform needs about 15 GB and half an hour the first time (measured for tvOS, 27 Dec 2026, on a busy machine with `MAKE_JOBS=5`). Keep its
+  folder while a patch is being worked on, because the libvlc checkout inside it is the slow
+  part, then delete it. A second run in the same folder takes about ten minutes: it compiles
+  again only what the patches touch.
+- Xcode's own build folder: `export VLCKIT_DERIVED_DATA=/Volumes/NMVe/Builds/vlckit-dd`. Every
+  script passes it, with its package folder, to each Xcode build it runs, VLCKit's own included
+  (that is half of `patches/vlckit/0001`). Without the variable they use `$VLCKIT_WORK/DerivedData`.
+- The simulator `VLCKit-AppleTV4K` is this project's standing Apple TV. `Scripts/prove.sh`
+  creates it when it is missing and shuts it down when it is done.
 
 ## Building from source on a shared machine
 
@@ -39,17 +44,25 @@ The build uses every core for an hour. Other sessions gate on load, so run it po
 MAKE_JOBS=4 nice -n 10 Scripts/build-from-source.sh tvos
 ```
 
-VLCKit's script runs with a bare `PATH` and builds the tools it misses. Set
-`VLC_PATH=/opt/homebrew/bin` to let it use Homebrew's instead. GNU make 4.4 or newer is required
-(`brew install make`, installed here 27 Dec 2026): with macOS's make 3.81 the build dies nine
-minutes in with "read jobs pipe: Resource temporarily unavailable".
+VLCKit's script runs with a bare `PATH` and builds the tools it misses, at the versions libvlc
+pins. Leave it that way:
+
+- **Do not put Homebrew on its path** (`VLC_PATH=/opt/homebrew/bin`). Homebrew's automake 1.20
+  adds `--tag=OBJC` to Objective-C compiles, libvlc's `dolt` wrapper takes that for the compiler,
+  and the build dies in the VideoToolbox plug-in with "--tag=OBJC: command not found". libvlc
+  pins automake 1.16.5.
+- **GNU make 4.4 or newer is required** (`brew install make`, installed here 27 Dec 2026): with
+  macOS's make 3.81 the build dies nine minutes in with "read jobs pipe: Resource temporarily
+  unavailable". `build-from-source.sh` finds `gmake` and puts only that ahead of the system one.
 
 ## Releasing
 
 1. `Scripts/package-official.sh` or `Scripts/build-from-source.sh <platforms>`.
-2. Prove the xcframework before it is public: build a package that takes it by `path:` and
-   imports `VLCKitSPM`, for tvOS, iOS and macOS, device and simulator. For a patched build,
-   also play something with it in homeTV.
+2. `Scripts/prove.sh`. It links the xcframework into a package for tvOS, iOS and macOS, device
+   and simulator, then plays a tone on the Apple TV simulator through both audio outputs and
+   reads VLC's log. It cannot hear, and the simulator has no wireless speaker: a change to how
+   VLC sounds or looks is also played in homeTV, and on Bruno's Apple TV when it is about
+   AirPlay (homeTV's notes say how to run a build there).
 3. Add the version to `CHANGELOG.md` and commit.
 4. `Scripts/release.sh <version>`. It uploads the zip, points `Package.swift` at it, commits,
    tags and pushes the branch you are on. It needs a clean tree.

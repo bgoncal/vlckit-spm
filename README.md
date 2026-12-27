@@ -60,7 +60,7 @@ Scripts/release.sh 3.7.401
 ```
 
 A from-source build of one platform compiles libvlc and every library under it, and takes about
-an hour. Name only the platforms the patch is for.
+half an hour the first time. Name only the platforms the patch is for.
 
 ## Licence
 

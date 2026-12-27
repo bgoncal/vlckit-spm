@@ -1,0 +1,71 @@
+From 422b874b72d6cfd6e514ec7db2210859f322eb00 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Pantale=C3=A3o=20Gon=C3=A7alves?=
+ <5808343+bgoncal@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:57:38 +0100
+Subject: [PATCH] build script: take the framework's deployment target and
+ Xcode's build folder from the environment
+
+Xcode 27 builds for tvOS 15 and iOS 15 at the lowest. The projects ask for
+tvOS 10.2 and iOS 9, so the archive step fails before compiling anything:
+
+    The tvOS deployment target 'TVOS_DEPLOYMENT_TARGET' is set to 10.2, but
+    the range of supported deployment target versions is 15.0 to 27.2.x.
+
+VLCKIT_DEPLOYMENT_TARGET, when set, is given to Xcode for the platform being
+built. libvlc keeps SDK_MIN, so its objects are compiled as upstream's are.
+
+VLCKIT_DERIVED_DATA, when set, is where Xcode keeps its intermediate files,
+instead of a folder in the home directory that nothing ever removes.
+
+With neither set, nothing changes.
+
+Not sent upstream: VideoLAN builds with an older Xcode to keep old systems.
+---
+ buildMobileVLCKit.sh | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/buildMobileVLCKit.sh b/buildMobileVLCKit.sh
+index 3e274a0f..e120bcc9 100755
+--- a/buildMobileVLCKit.sh
++++ b/buildMobileVLCKit.sh
+@@ -273,14 +273,36 @@ buildxcodeproj()
+         defs="$defs NOSCARYCODECS"
+     fi
+ 
++    # The framework's own deployment target. It is SDK_MIN, as libvlc's, unless
++    # VLCKIT_DEPLOYMENT_TARGET says otherwise: an Xcode that no longer builds
++    # for SDK_MIN refuses the project before compiling anything.
++    local deploymentflag="IPHONEOS_DEPLOYMENT_TARGET=${SDK_MIN}"
++    if [ -n "${VLCKIT_DEPLOYMENT_TARGET}" ]; then
++        if [ "$TVOS" = "yes" ]; then
++            deploymentflag="TVOS_DEPLOYMENT_TARGET=${VLCKIT_DEPLOYMENT_TARGET}"
++        elif [ "$MACOS" = "yes" ]; then
++            deploymentflag="MACOSX_DEPLOYMENT_TARGET=${VLCKIT_DEPLOYMENT_TARGET}"
++        else
++            deploymentflag="IPHONEOS_DEPLOYMENT_TARGET=${VLCKIT_DEPLOYMENT_TARGET}"
++        fi
++    fi
++
++    # Where Xcode keeps its intermediate files: its own default, in the home
++    # folder, unless VLCKIT_DERIVED_DATA names a folder (without spaces).
++    local deriveddataflags=""
++    if [ -n "${VLCKIT_DERIVED_DATA}" ]; then
++        deriveddataflags="-derivedDataPath ${VLCKIT_DERIVED_DATA} -clonedSourcePackagesDirPath ${VLCKIT_DERIVED_DATA}/SourcePackages"
++    fi
++
+     xcodebuild archive \
+                -project "$1.xcodeproj" \
+                -sdk $PLATFORM$SDK \
+                -configuration ${CONFIGURATION} \
+                -scheme "$target" \
+                -archivePath build/"$target"-$PLATFORM$SDK.xcarchive \
++               ${deriveddataflags} \
+                ARCHS="${architectures}" \
+-               IPHONEOS_DEPLOYMENT_TARGET=${SDK_MIN} \
++               ${deploymentflag} \
+                ${bitcodeflag} \
+                SKIP_INSTALL=no \
+                > ${out}
+-- 
+2.54.0 (Apple Git-157)
+

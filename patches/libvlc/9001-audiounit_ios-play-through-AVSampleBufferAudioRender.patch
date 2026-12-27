@@ -1,0 +1,861 @@
+From daf831b2f8a65163c9bf9667f109a531e0ba5dda Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Pantale=C3=A3o=20Gon=C3=A7alves?=
+ <5808343+bgoncal@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:59:49 +0100
+Subject: [PATCH] audiounit_ios: play through AVSampleBufferAudioRenderer on a
+ route with a long delay
+
+Seen on an Apple TV whose speakers are HomePods, with VLC as homeTV's engine:
+pausing stops the picture while the sound goes on for a couple of seconds, and
+after resuming or seeking the sound takes a couple of seconds to come back.
+
+A RemoteIO unit plays in real time. What its render callback has handed over is
+already on its way to the speaker and cannot be called back, and over AirPlay
+that is about two seconds of sound. So a pause cannot silence it, and whatever
+is rendered after a resume or a seek is heard two seconds later, while the
+picture does not wait. ca_Initialize() also caps the delay it schedules for at
+one second, so on such a route the sound stays behind the picture as well.
+
+AVSampleBufferAudioRenderer takes sound ahead of time, stamped with a position
+on a timeline, and its synchronizer says which position is heard when. Over
+AirPlay the system sends that sound to the speaker early and keeps it there:
+a pause is an order to the speaker, a resume finds the sound already waiting,
+and a start is set for the very date the first frame is to be heard, however
+long the route takes to carry it. This is what VLC 4's avsamplebuffer module
+does; this change fits the same output to the VLC 3 audio output interface,
+inside audiounit_ios so that the session handling stays in one place:
+
+ - play() gives blocks dated with the system time they are to be heard at. The
+   timeline starts at zero with the first block after a flush and is set, with
+   setRate:time:atHostTime:, to be at zero on that block's date. Blocks come
+   ahead of their date by the input's caching, which is the time the system has
+   to get the sound to the speaker.
+ - time_get() answers how long until the next frame given would be heard: the
+   length given so far minus the synchronizer's clock.
+ - pause() sets the synchronizer's rate, and leaves the AVAudioSession active.
+ - flush() empties the renderer; with wait, it first lets what was given play.
+
+The AudioUnit stays the output everywhere else. The new option
+--audiounit-ios-samplebuffer chooses: -1 (default) uses the sample-buffer
+output when the route has an AirPlay port or at least half a second of delay,
+0 never, 1 always. It needs iOS or tvOS 14.5.
+
+If VLC's core flushes three times in a row right after a start, the delay
+reported is being rejected over and over (the synchronizer's clock not
+beginning where it was told), which would mean no sound at all: the output
+then reports its schedule instead of that clock for the rest of the stream.
+
+Not sent upstream: VLC 3 is in maintenance and VLC 4 has its own module.
+---
+ modules/audio_output/Makefile.am        |   2 +-
+ modules/audio_output/audiounit_ios.m    | 661 +++++++++++++++++++++++-
+ modules/audio_output/coreaudio_common.c |   7 +
+ modules/audio_output/coreaudio_common.h |   6 +
+ 4 files changed, 666 insertions(+), 10 deletions(-)
+
+diff --git a/modules/audio_output/Makefile.am b/modules/audio_output/Makefile.am
+index bb2da0d459..8ab33d7f86 100644
+--- a/modules/audio_output/Makefile.am
++++ b/modules/audio_output/Makefile.am
+@@ -114,7 +114,7 @@ endif
+ libaudiounit_ios_plugin_la_SOURCES = audio_output/audiounit_ios.m \
+ 	audio_output/coreaudio_common.c audio_output/coreaudio_common.h
+ libaudiounit_ios_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(aoutdir)' \
+-	-Wl,-framework,Foundation,-framework,CoreAudio,-framework,AudioToolbox,-framework,UIKit,-framework,AVFoundation
++	-Wl,-framework,Foundation,-framework,CoreAudio,-framework,AudioToolbox,-framework,UIKit,-framework,AVFoundation,-framework,CoreMedia
+ if HAVE_IOS
+ aout_LTLIBRARIES += libaudiounit_ios_plugin.la
+ endif
+diff --git a/modules/audio_output/audiounit_ios.m b/modules/audio_output/audiounit_ios.m
+index 535a7dc139..fb6f64405a 100644
+--- a/modules/audio_output/audiounit_ios.m
++++ b/modules/audio_output/audiounit_ios.m
+@@ -30,6 +30,7 @@
+ #import <CoreAudio/CoreAudioTypes.h>
+ #import <Foundation/Foundation.h>
+ #import <AVFoundation/AVFoundation.h>
++#import <CoreMedia/CoreMedia.h>
+ #import <mach/mach_time.h>
+ 
+ #pragma mark -
+@@ -38,12 +39,21 @@
+ static int  Open  (vlc_object_t *);
+ static void Close (vlc_object_t *);
+ 
++#define SB_CFG "audiounit-ios-samplebuffer"
++#define SB_TEXT N_("Sample-buffer output")
++#define SB_LONGTEXT N_( \
++    "Play through AVSampleBufferAudioRenderer instead of an AudioUnit. " \
++    "-1: only on a route with a long delay, such as AirPlay (default). " \
++    "0: never. 1: always.")
++
+ vlc_module_begin ()
+     set_shortname("audiounit_ios")
+     set_description("AudioUnit output for iOS")
+     set_capability("audio output", 101)
+     set_category(CAT_AUDIO)
+     set_subcategory(SUBCAT_AUDIO_AOUT)
++    add_integer(SB_CFG, -1, SB_TEXT, SB_LONGTEXT, true)
++        change_integer_range(-1, 1)
+     set_callbacks(Open, Close)
+ vlc_module_end ()
+ 
+@@ -154,6 +164,40 @@ - (NSInteger)removeAoutInstance:(AoutWrapper *)wrapperInstance
+     bool      b_spatial_audio_supported;
+     enum au_dev au_dev;
+ 
++    /* The sample-buffer output, used instead of the AudioUnit on a route with
++     * a long delay (see "sample-buffer output" below). The objects are kept as
++     * id because their classes are newer than this module's deployment
++     * target. */
++    struct
++    {
++        bool                b_active;
++        id                  renderer;   /* AVSampleBufferAudioRenderer */
++        id                  sync;       /* AVSampleBufferRenderSynchronizer */
++        CMAudioFormatDescriptionRef fmt_desc;
++        dispatch_queue_t    data_queue;
++
++        vlc_mutex_t         lock;
++        vlc_cond_t          wait;
++        block_t             *p_chain;   /* taken from VLC, not yet enqueued */
++        block_t             **pp_last;
++        unsigned            i_rate;
++        size_t              i_bytes_per_frame;
++        int64_t             i_accepted_frames; /* taken from VLC since the last flush */
++        int64_t             i_enqueued_frames; /* given to the renderer */
++        /* System date at which the first frame taken since the last flush is to
++         * be heard, moved forward by every pause. VLC_TS_INVALID until that
++         * first frame comes. */
++        vlc_tick_t          i_start_date;
++        vlc_tick_t          i_first_play_date; /* when that first frame came */
++        vlc_tick_t          i_pause_date;
++        vlc_tick_t          i_last_log_date;
++        bool                b_stopped;  /* the feeder must return */
++        bool                b_paused;
++        bool                b_running;  /* the synchronizer was told to run */
++        unsigned            i_quick_flushes;
++        bool                b_model_only;
++    } sb;
++
+     /* sw gain */
+     float               soft_gain;
+     bool                soft_mute;
+@@ -238,6 +282,15 @@ - (void)handleSpatialCapabilityChange:(NSNotification *)notification
+         }
+     }
+ }
++
++- (void)sampleBufferRendererNeedsRestart:(NSNotification *)notification
++{
++    audio_output_t *p_aout = [self aout];
++
++    msg_Warn(p_aout, "sample-buffer output must restart: %s",
++             notification.name.UTF8String);
++    aout_RestartRequest(p_aout, AOUT_RESTART_OUTPUT);
++}
+ @end
+ 
+ static void
+@@ -484,13 +537,21 @@ static int role2policy_cmp(const void *key, const void *val)
+     ca_Flush(p_aout, wait);
+ }
+ 
++static void sb_SetMute(audio_output_t *p_aout, bool mute)
++    API_AVAILABLE(ios(14.5), tvos(14.5));
++
+ static int
+ MuteSet(audio_output_t *p_aout, bool mute)
+ {
+     struct aout_sys_t * p_sys = p_aout->sys;
+ 
+     p_sys->b_muted = mute;
+-    if (p_sys->au_unit != NULL)
++    if (p_sys->sb.b_active)
++    {
++        if (@available(iOS 14.5, tvOS 14.5, *))
++            sb_SetMute(p_aout, mute);
++    }
++    else if (p_sys->au_unit != NULL)
+     {
+         Pause(p_aout, mute, 0);
+         if (mute)
+@@ -511,6 +572,551 @@ static int role2policy_cmp(const void *key, const void *val)
+         ca_Play(p_aout, p_block);
+ }
+ 
++#pragma mark -
++#pragma mark sample-buffer output
++
++/* Why a second way to play.
++ *
++ * A RemoteIO unit plays in real time. What its render callback has handed over
++ * is already on its way to the speaker and cannot be called back. To a speaker
++ * reached over AirPlay that is about two seconds of sound, so:
++ *  - on pause the picture stops and the sound goes on for two seconds;
++ *  - on resume, and after a seek, the sound comes two seconds after the
++ *    picture, because what is rendered now is heard two seconds from now;
++ *  - ca_Initialize() cannot schedule more than one second ahead, so the sound
++ *    also stays behind the picture by whatever the route adds beyond that.
++ *
++ * AVSampleBufferAudioRenderer is the other kind of output. It takes sound
++ * ahead of time, stamped with a position on a timeline, and its synchronizer
++ * says which position is to be heard at which moment. Over AirPlay the system
++ * sends that sound to the speaker early and keeps it there, so a pause is an
++ * order to the speaker and takes effect at once, a resume has the sound already
++ * waiting, and a start can be set for the very date VLC wants the first frame
++ * heard, however long the route takes to carry it.
++ *
++ * This is the approach of VLC 4's avsamplebuffer module, fitted to the VLC 3
++ * audio output: play() gives blocks dated with the system time they are to be
++ * heard at, and time_get() answers how long until the next frame given would
++ * be heard. The timeline starts at zero with the first block after a flush,
++ * and is set to be at zero on that block's date. */
++
++#define SB_AVAILABLE API_AVAILABLE(ios(14.5), tvos(14.5))
++
++/* A route whose delay is at least this long is played through the
++ * sample-buffer output even when it is not an AirPlay port. */
++#define SB_LATENCY_THRESHOLD_SEC 0.5
++
++/* A flush that comes this soon after a start, this many times in a row, is the
++ * core rejecting the delay this output reports (see sb_Flush). */
++#define SB_QUICK_FLUSH_US (3 * CLOCK_FREQ)
++#define SB_QUICK_FLUSH_MAX 3
++
++static bool
++sb_Wanted(audio_output_t *p_aout, const audio_sample_format_t *fmt)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++
++    if (aout_BitsPerSample(fmt->i_format) == 0)
++        return false; /* PCM only */
++
++    const int64_t mode = var_InheritInteger(p_aout, SB_CFG);
++    if (mode == 0)
++        return false;
++
++    if (@available(iOS 14.5, tvOS 14.5, *))
++    {
++        if (mode > 0)
++            return true;
++
++        for (AVAudioSessionPortDescription *out in
++             [[p_sys->avInstance currentRoute] outputs])
++        {
++            if ([out.portType isEqualToString:AVAudioSessionPortAirPlay])
++                return true;
++        }
++        return [p_sys->avInstance outputLatency] >= SB_LATENCY_THRESHOLD_SEC;
++    }
++    return false;
++}
++
++static inline vlc_tick_t
++sb_FramesToTicks(const struct aout_sys_t *p_sys, int64_t i_frames)
++{
++    return i_frames * CLOCK_FREQ / p_sys->sb.i_rate;
++}
++
++/* The position on the timeline that is being heard at the date now. Negative
++ * while the start date is still ahead. Must be called with sb.lock held. */
++static vlc_tick_t SB_AVAILABLE
++sb_PositionLocked(struct aout_sys_t *p_sys, vlc_tick_t now, bool *p_from_clock)
++{
++    const vlc_tick_t scheduled = now - p_sys->sb.i_start_date;
++
++    *p_from_clock = false;
++    if (scheduled < 0 || !p_sys->sb.b_running || p_sys->sb.b_model_only)
++        return scheduled;
++
++    /* Running: the synchronizer's clock follows the speaker, the schedule
++     * follows this machine's clock, and the two drift apart over a film. */
++    AVSampleBufferRenderSynchronizer *sync = p_sys->sb.sync;
++    CMTimebaseRef timebase = sync.timebase;
++    if (timebase == NULL || CMTimebaseGetRate(timebase) == 0.0)
++        return scheduled;
++
++    const CMTime time = CMTimeConvertScale(CMTimebaseGetTime(timebase),
++                                           CLOCK_FREQ,
++                                           kCMTimeRoundingMethod_Default);
++    if (!CMTIME_IS_NUMERIC(time))
++        return scheduled;
++
++    *p_from_clock = true;
++    return time.value;
++}
++
++static int SB_AVAILABLE
++sb_TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++
++    vlc_mutex_lock(&p_sys->sb.lock);
++    if (p_sys->sb.i_start_date == VLC_TS_INVALID || p_sys->sb.b_paused)
++    {
++        vlc_mutex_unlock(&p_sys->sb.lock);
++        return -1;
++    }
++
++    const vlc_tick_t now = mdate();
++    bool b_from_clock;
++    const vlc_tick_t position = sb_PositionLocked(p_sys, now, &b_from_clock);
++
++    /* The next frame given will be heard when the timeline reaches the end of
++     * what was given so far. */
++    *delay = sb_FramesToTicks(p_sys, p_sys->sb.i_accepted_frames) - position;
++
++    if (b_from_clock && now - p_sys->sb.i_last_log_date >= 10 * CLOCK_FREQ)
++    {
++        p_sys->sb.i_last_log_date = now;
++        msg_Dbg(p_aout, "sample-buffer clock is %"PRId64" us from its schedule, "
++                "%"PRId64" us of sound ahead",
++                position - (now - p_sys->sb.i_start_date), *delay);
++    }
++    vlc_mutex_unlock(&p_sys->sb.lock);
++    return 0;
++}
++
++static void
++sb_FreeBlock(void *refcon, void *doomedMemoryBlock, size_t sizeInBytes)
++{
++    VLC_UNUSED(doomedMemoryBlock); VLC_UNUSED(sizeInBytes);
++    block_Release(refcon);
++}
++
++/* Wraps a block, which it takes, in a sample buffer stamped with the timeline
++ * position of its first frame. Must be called with sb.lock held. */
++static CMSampleBufferRef SB_AVAILABLE
++sb_WrapLocked(audio_output_t *p_aout, block_t *p_block)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++
++    const CMBlockBufferCustomBlockSource source = {
++        .version = kCMBlockBufferCustomBlockSourceVersion,
++        .FreeBlock = sb_FreeBlock,
++        .refCon = p_block,
++    };
++
++    CMBlockBufferRef block_buf;
++    OSStatus status =
++        CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,
++                                           p_block->p_buffer, p_block->i_buffer,
++                                           NULL, &source, 0, p_block->i_buffer,
++                                           0, &block_buf);
++    if (status != noErr)
++    {
++        msg_Err(p_aout, "CMBlockBuffer creation failed (%li)", (long) status);
++        block_Release(p_block);
++        return NULL;
++    }
++    /* From here the block belongs to block_buf, and goes with it. */
++
++    const CMSampleTimingInfo timing = {
++        .duration = kCMTimeInvalid,
++        .presentationTimeStamp = CMTimeMake(p_sys->sb.i_enqueued_frames,
++                                            p_sys->sb.i_rate),
++        .decodeTimeStamp = kCMTimeInvalid,
++    };
++    const size_t sample_size = p_sys->sb.i_bytes_per_frame;
++
++    CMSampleBufferRef sample_buf;
++    status = CMSampleBufferCreateReady(kCFAllocatorDefault, block_buf,
++                                       p_sys->sb.fmt_desc,
++                                       p_block->i_nb_samples, 1, &timing,
++                                       1, &sample_size, &sample_buf);
++    CFRelease(block_buf);
++    if (status != noErr)
++    {
++        msg_Err(p_aout, "CMSampleBuffer creation failed (%li)", (long) status);
++        return NULL;
++    }
++    return sample_buf;
++}
++
++/* Runs on sb.data_queue whenever the renderer can take more. It waits there
++ * for blocks, as VLC 4's module does, and returns when the renderer is full or
++ * the output is flushed. */
++static void SB_AVAILABLE
++sb_Feed(audio_output_t *p_aout)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferAudioRenderer *renderer = p_sys->sb.renderer;
++
++    vlc_mutex_lock(&p_sys->sb.lock);
++    while (!p_sys->sb.b_stopped && renderer.readyForMoreMediaData)
++    {
++        while (!p_sys->sb.b_stopped && p_sys->sb.p_chain == NULL)
++            vlc_cond_wait(&p_sys->sb.wait, &p_sys->sb.lock);
++        if (p_sys->sb.b_stopped)
++            break;
++
++        block_t *p_block = p_sys->sb.p_chain;
++        p_sys->sb.p_chain = p_block->p_next;
++        if (p_sys->sb.p_chain == NULL)
++            p_sys->sb.pp_last = &p_sys->sb.p_chain;
++        p_block->p_next = NULL;
++
++        const unsigned i_frames = p_block->i_nb_samples;
++        CMSampleBufferRef sample_buf = sb_WrapLocked(p_aout, p_block);
++        /* Counted even when the wrapping failed: the timeline keeps its place
++         * and the lost block is a gap, not a shift. */
++        p_sys->sb.i_enqueued_frames += i_frames;
++        if (sample_buf == NULL)
++            continue;
++
++        [renderer enqueueSampleBuffer:sample_buf];
++        CFRelease(sample_buf);
++    }
++    vlc_mutex_unlock(&p_sys->sb.lock);
++}
++
++/* Tells the synchronizer to have the timeline at zero on the start date.
++ * Given ahead of that date, the system has the time in between to get the
++ * sound to the speaker; given late, the timeline is where it would have been
++ * and the sound that is already past is skipped, so the picture never waits.
++ * Must be called with sb.lock held. */
++static void SB_AVAILABLE
++sb_RunLocked(audio_output_t *p_aout)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferRenderSynchronizer *sync = p_sys->sb.sync;
++
++    /* mdate() and the host clock both count from mach_absolute_time(). */
++    const CMTime host_time = CMTimeMake(p_sys->sb.i_start_date, CLOCK_FREQ);
++    [sync setRate:1.0f time:kCMTimeZero atHostTime:host_time];
++    p_sys->sb.b_running = true;
++
++    msg_Dbg(p_aout, "sample-buffer output starts in %"PRId64" us",
++            p_sys->sb.i_start_date - mdate());
++}
++
++static void SB_AVAILABLE
++sb_Play(audio_output_t *p_aout, block_t *p_block)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferAudioRenderer *renderer = p_sys->sb.renderer;
++
++    if (unlikely(p_block->i_nb_samples == 0))
++    {
++        block_Release(p_block);
++        return;
++    }
++
++    vlc_mutex_lock(&p_sys->sb.lock);
++    const bool b_first = p_sys->sb.i_start_date == VLC_TS_INVALID;
++    if (b_first)
++    {
++        p_sys->sb.i_start_date = p_block->i_pts;
++        p_sys->sb.i_first_play_date = mdate();
++        p_sys->sb.i_last_log_date = p_sys->sb.i_first_play_date;
++        p_sys->sb.i_accepted_frames = p_sys->sb.i_enqueued_frames = 0;
++        p_sys->sb.b_stopped = false;
++        /* A pause that began before this block does not move its date. */
++        p_sys->sb.i_pause_date = p_sys->sb.i_first_play_date;
++    }
++    p_sys->sb.i_accepted_frames += p_block->i_nb_samples;
++    block_ChainLastAppend(&p_sys->sb.pp_last, p_block);
++    vlc_cond_signal(&p_sys->sb.wait);
++
++    if (b_first && !p_sys->sb.b_paused)
++        sb_RunLocked(p_aout);
++    vlc_mutex_unlock(&p_sys->sb.lock);
++
++    if (b_first)
++    {
++        [renderer requestMediaDataWhenReadyOnQueue:p_sys->sb.data_queue
++                                         usingBlock:^{
++            sb_Feed(p_aout);
++        }];
++    }
++
++    if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed)
++    {
++        msg_Err(p_aout, "sample-buffer renderer failed (%s), restarting",
++                renderer.error.localizedDescription.UTF8String);
++        aout_RestartRequest(p_aout, AOUT_RESTART_OUTPUT);
++    }
++}
++
++static void SB_AVAILABLE
++sb_Pause(audio_output_t *p_aout, bool pause, vlc_tick_t date)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferRenderSynchronizer *sync = p_sys->sb.sync;
++
++    /* The AVAudioSession stays active through a pause, unlike with the
++     * AudioUnit: over AirPlay, activating it again is part of the wait for the
++     * sound to come back. */
++
++    vlc_mutex_lock(&p_sys->sb.lock);
++    if (pause == p_sys->sb.b_paused)
++    {
++        vlc_mutex_unlock(&p_sys->sb.lock);
++        return;
++    }
++    p_sys->sb.b_paused = pause;
++
++    if (pause)
++    {
++        p_sys->sb.i_pause_date = date;
++        if (p_sys->sb.b_running)
++        {
++            if (date < p_sys->sb.i_start_date)
++            {
++                /* Not begun yet: call the start off, it is set again on
++                 * resume for the date moved by the pause. */
++                [sync setRate:0.0f time:kCMTimeZero];
++                p_sys->sb.b_running = false;
++            }
++            else
++                sync.rate = 0.0f;
++        }
++    }
++    else if (p_sys->sb.i_start_date != VLC_TS_INVALID)
++    {
++        /* Everything is heard later by the length of the pause. */
++        if (date > p_sys->sb.i_pause_date)
++            p_sys->sb.i_start_date += date - p_sys->sb.i_pause_date;
++
++        if (p_sys->sb.b_running)
++            sync.rate = 1.0f;
++        else
++            sb_RunLocked(p_aout);
++    }
++    vlc_mutex_unlock(&p_sys->sb.lock);
++}
++
++static void SB_AVAILABLE
++sb_Flush(audio_output_t *p_aout, bool wait)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferAudioRenderer *renderer = p_sys->sb.renderer;
++    AVSampleBufferRenderSynchronizer *sync = p_sys->sb.sync;
++
++    vlc_mutex_lock(&p_sys->sb.lock);
++    if (p_sys->sb.i_start_date == VLC_TS_INVALID)
++    {
++        vlc_mutex_unlock(&p_sys->sb.lock);
++        return; /* Nothing was given since the last flush */
++    }
++
++    const vlc_tick_t now = mdate();
++    if (wait)
++    {
++        /* Drain: let what was given be heard. */
++        vlc_tick_t left = 0;
++        if (!p_sys->sb.b_paused)
++        {
++            bool b_from_clock;
++            left = sb_FramesToTicks(p_sys, p_sys->sb.i_accepted_frames)
++                 - sb_PositionLocked(p_sys, now, &b_from_clock);
++        }
++        vlc_mutex_unlock(&p_sys->sb.lock);
++        if (left > 0)
++            msleep(__MIN(left, 10 * CLOCK_FREQ) + 10000);
++        vlc_mutex_lock(&p_sys->sb.lock);
++    }
++    else if (!p_sys->sb.b_model_only)
++    {
++        /* The core flushes by itself when the delay reported says the sound
++         * is late. Once is a hiccup. Again and again, each time right after a
++         * start, it means the synchronizer's clock does not begin where it was
++         * told to, and no restart will ever satisfy the core: there would be
++         * no sound at all. Then report the schedule instead of the clock, and
++         * play. Seeking three times in three seconds ends up here too, and
++         * costs that stream only the correction of clock drift. */
++        if (now - p_sys->sb.i_first_play_date < SB_QUICK_FLUSH_US)
++        {
++            if (++p_sys->sb.i_quick_flushes >= SB_QUICK_FLUSH_MAX)
++            {
++                p_sys->sb.b_model_only = true;
++                msg_Warn(p_aout, "sample-buffer output flushed %u times right "
++                         "after starting: reporting its schedule, not its clock",
++                         p_sys->sb.i_quick_flushes);
++            }
++        }
++        else
++            p_sys->sb.i_quick_flushes = 0;
++    }
++
++    p_sys->sb.b_stopped = true;
++    block_ChainRelease(p_sys->sb.p_chain);
++    p_sys->sb.p_chain = NULL;
++    p_sys->sb.pp_last = &p_sys->sb.p_chain;
++    vlc_cond_signal(&p_sys->sb.wait);
++
++    [sync setRate:0.0f time:kCMTimeZero];
++    p_sys->sb.b_running = false;
++    [renderer stopRequestingMediaData];
++    [renderer flush];
++
++    p_sys->sb.i_start_date = VLC_TS_INVALID;
++    p_sys->sb.i_accepted_frames = p_sys->sb.i_enqueued_frames = 0;
++    vlc_mutex_unlock(&p_sys->sb.lock);
++
++    /* stopRequestingMediaData does not wait for a feeder that is running. */
++    dispatch_sync(p_sys->sb.data_queue, ^{});
++}
++
++static void SB_AVAILABLE
++sb_SetMute(audio_output_t *p_aout, bool mute)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferAudioRenderer *renderer = p_sys->sb.renderer;
++
++    /* Muted, the timeline goes on: the sound is back at once and in step. */
++    renderer.muted = mute;
++}
++
++static void SB_AVAILABLE
++sb_Stop(audio_output_t *p_aout)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++    AVSampleBufferAudioRenderer *renderer = p_sys->sb.renderer;
++    AVSampleBufferRenderSynchronizer *sync = p_sys->sb.sync;
++
++    sb_Flush(p_aout, false);
++
++    [sync removeRenderer:renderer atTime:kCMTimeInvalid completionHandler:nil];
++    [renderer release];
++    [sync release];
++    CFRelease(p_sys->sb.fmt_desc);
++    dispatch_release(p_sys->sb.data_queue);
++
++    p_sys->sb.renderer = nil;
++    p_sys->sb.sync = nil;
++    p_sys->sb.fmt_desc = NULL;
++    p_sys->sb.data_queue = NULL;
++    p_sys->sb.b_active = false;
++}
++
++static int SB_AVAILABLE
++sb_Start(audio_output_t *p_aout, audio_sample_format_t *restrict fmt)
++{
++    struct aout_sys_t *p_sys = p_aout->sys;
++
++    fmt->i_format = VLC_CODEC_FL32;
++    aout_FormatPrepare(fmt);
++
++    AudioChannelLayout *layout = NULL;
++    size_t layout_size = 0;
++    if (ca_MapInputLayout(p_aout, fmt, &layout, &layout_size) != VLC_SUCCESS)
++        return VLC_EGENERIC;
++
++    AudioStreamBasicDescription desc = {
++        .mSampleRate = fmt->i_rate,
++        .mFormatID = kAudioFormatLinearPCM,
++        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
++        .mChannelsPerFrame = aout_FormatNbChannels(fmt),
++        .mFramesPerPacket = 1,
++        .mBitsPerChannel = 32,
++    };
++    desc.mBytesPerFrame = desc.mBitsPerChannel * desc.mChannelsPerFrame / 8;
++    desc.mBytesPerPacket = desc.mBytesPerFrame * desc.mFramesPerPacket;
++
++    CMAudioFormatDescriptionRef fmt_desc;
++    OSStatus status =
++        CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &desc, layout_size,
++                                       layout, 0, NULL, NULL, &fmt_desc);
++    free(layout);
++    if (status != noErr)
++    {
++        msg_Warn(p_aout, "CMAudioFormatDescription creation failed (%li)",
++                 (long) status);
++        return VLC_EGENERIC;
++    }
++
++    AVSampleBufferAudioRenderer *renderer =
++        [[AVSampleBufferAudioRenderer alloc] init];
++    AVSampleBufferRenderSynchronizer *sync =
++        [[AVSampleBufferRenderSynchronizer alloc] init];
++    dispatch_queue_t data_queue =
++        dispatch_queue_create("org.videolan.vlc.audiounit_ios.samplebuffer",
++                              DISPATCH_QUEUE_SERIAL);
++    if (renderer == nil || sync == nil || data_queue == NULL)
++    {
++        [renderer release];
++        [sync release];
++        if (data_queue != NULL)
++            dispatch_release(data_queue);
++        CFRelease(fmt_desc);
++        return VLC_EGENERIC;
++    }
++
++    /* The timeline follows the dates VLC gives, not the moment the renderer
++     * has enough sound: a start that waited would put the sound behind the
++     * picture, which does not wait. */
++    sync.delaysRateChangeUntilHasSufficientMediaData = NO;
++    [sync addRenderer:renderer];
++    renderer.muted = p_sys->b_muted;
++
++    p_sys->sb.renderer = renderer;
++    p_sys->sb.sync = sync;
++    p_sys->sb.fmt_desc = fmt_desc;
++    p_sys->sb.data_queue = data_queue;
++    p_sys->sb.p_chain = NULL;
++    p_sys->sb.pp_last = &p_sys->sb.p_chain;
++    p_sys->sb.i_rate = fmt->i_rate;
++    p_sys->sb.i_bytes_per_frame = desc.mBytesPerFrame;
++    p_sys->sb.i_accepted_frames = p_sys->sb.i_enqueued_frames = 0;
++    p_sys->sb.i_start_date = VLC_TS_INVALID;
++    p_sys->sb.i_first_play_date = 0;
++    p_sys->sb.i_pause_date = 0;
++    p_sys->sb.i_last_log_date = 0;
++    p_sys->sb.b_stopped = true;
++    p_sys->sb.b_paused = false;
++    p_sys->sb.b_running = false;
++    p_sys->sb.i_quick_flushes = 0;
++    p_sys->sb.b_model_only = false;
++    p_sys->sb.b_active = true;
++
++    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++    [center addObserver:p_sys->aoutWrapper
++               selector:@selector(sampleBufferRendererNeedsRestart:)
++                   name:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
++                 object:renderer];
++    if (@available(iOS 15.0, tvOS 15.0, *))
++    {
++        [center addObserver:p_sys->aoutWrapper
++                   selector:@selector(sampleBufferRendererNeedsRestart:)
++                       name:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification
++                     object:renderer];
++    }
++
++    p_aout->play = sb_Play;
++    p_aout->pause = sb_Pause;
++    p_aout->flush = sb_Flush;
++    p_aout->time_get = sb_TimeGet;
++    return VLC_SUCCESS;
++}
++
+ #pragma mark initialization
+ 
+ static void
+@@ -521,18 +1127,26 @@ static int role2policy_cmp(const void *key, const void *val)
+ 
+     [[NSNotificationCenter defaultCenter] removeObserver:p_sys->aoutWrapper];
+ 
+-    if (!p_sys->b_stopped)
++    if (p_sys->sb.b_active)
+     {
+-        err = AudioOutputUnitStop(p_sys->au_unit);
+-        if (err != noErr)
+-            ca_LogWarn("AudioOutputUnitStop failed");
++        if (@available(iOS 14.5, tvOS 14.5, *))
++            sb_Stop(p_aout);
+     }
++    else
++    {
++        if (!p_sys->b_stopped)
++        {
++            err = AudioOutputUnitStop(p_sys->au_unit);
++            if (err != noErr)
++                ca_LogWarn("AudioOutputUnitStop failed");
++        }
+ 
+-    au_Uninitialize(p_aout, p_sys->au_unit);
++        au_Uninitialize(p_aout, p_sys->au_unit);
+ 
+-    err = AudioComponentInstanceDispose(p_sys->au_unit);
+-    if (err != noErr)
+-        ca_LogWarn("AudioComponentInstanceDispose failed");
++        err = AudioComponentInstanceDispose(p_sys->au_unit);
++        if (err != noErr)
++            ca_LogWarn("AudioComponentInstanceDispose failed");
++    }
+ 
+     avas_resetPreferredNumberOfChannels(p_aout);
+ 
+@@ -622,6 +1236,26 @@ static int role2policy_cmp(const void *key, const void *val)
+ 
+     p_aout->current_sink_info.headphones = port_type == PORT_TYPE_HEADPHONES;
+ 
++    if (sb_Wanted(p_aout, fmt))
++    {
++        if (@available(iOS 14.5, tvOS 14.5, *))
++        {
++            if (sb_Start(p_aout, fmt) == VLC_SUCCESS)
++            {
++                fmt->channel_type = AUDIO_CHANNEL_TYPE_BITMAP;
++                aout_SoftVolumeStart( p_aout );
++
++                msg_Dbg(p_aout, "sample-buffer output opened for %4.4s %s, on a "
++                        "route with %.0f ms of delay",
++                        (const char *)&fmt->i_format,
++                        aout_FormatPrintChannels(fmt),
++                        [p_sys->avInstance outputLatency] * 1000.0);
++                return VLC_SUCCESS;
++            }
++            msg_Warn(p_aout, "sample-buffer output failed, using the AudioUnit");
++        }
++    }
++
+     p_sys->au_unit = au_NewOutputInstance(p_aout, kAudioUnitSubType_RemoteIO);
+     if (p_sys->au_unit == NULL)
+         goto error;
+@@ -641,6 +1275,8 @@ static int role2policy_cmp(const void *key, const void *val)
+         goto error;
+ 
+     p_aout->play = Play;
++    /* The sample-buffer output may have set its own on an earlier start. */
++    p_aout->time_get = ca_TimeGet;
+ 
+     err = AudioOutputUnitStart(p_sys->au_unit);
+     if (err != noErr)
+@@ -710,6 +1346,9 @@ static int DeviceSelect(audio_output_t *p_aout, const char *psz_id)
+ 
+     [sys->aoutWrapper release];
+ 
++    vlc_cond_destroy(&sys->sb.wait);
++    vlc_mutex_destroy(&sys->sb.lock);
++
+     ca_Close(aout);
+     free(sys);
+ }
+@@ -740,6 +1379,10 @@ static int DeviceSelect(audio_output_t *p_aout, const char *psz_id)
+         return VLC_ENOMEM;
+     }
+ 
++    vlc_mutex_init(&sys->sb.lock);
++    vlc_cond_init(&sys->sb.wait);
++    sys->sb.b_active = false;
++
+     sys->b_muted = false;
+     sys->b_preferred_channels_set = false;
+     sys->b_spatial_audio_supported = false;
+diff --git a/modules/audio_output/coreaudio_common.c b/modules/audio_output/coreaudio_common.c
+index 6046f7627b..ba389f42d9 100644
+--- a/modules/audio_output/coreaudio_common.c
++++ b/modules/audio_output/coreaudio_common.c
+@@ -826,6 +826,13 @@ MapInputLayout(audio_output_t *p_aout, const audio_sample_format_t *fmt,
+     return VLC_SUCCESS;
+ }
+ 
++int
++ca_MapInputLayout(audio_output_t *p_aout, const audio_sample_format_t *fmt,
++                  AudioChannelLayout **inlayoutp, size_t *inlayout_size)
++{
++    return MapInputLayout(p_aout, fmt, inlayoutp, inlayout_size);
++}
++
+ int
+ au_Initialize(audio_output_t *p_aout, AudioUnit au, audio_sample_format_t *fmt,
+               const AudioChannelLayout *outlayout, vlc_tick_t i_dev_latency_us,
+diff --git a/modules/audio_output/coreaudio_common.h b/modules/audio_output/coreaudio_common.h
+index bf5a0dcca2..6c8806e84f 100644
+--- a/modules/audio_output/coreaudio_common.h
++++ b/modules/audio_output/coreaudio_common.h
+@@ -117,3 +117,9 @@ int  au_Initialize(audio_output_t *p_aout, AudioUnit au,
+                    bool *warn_configuration);
+ 
+ void au_Uninitialize(audio_output_t *p_aout, AudioUnit au);
++
++/* The layout of fmt as CoreAudio channel descriptions, in VLC's own channel
++ * order. The caller frees *inlayoutp. */
++int  ca_MapInputLayout(audio_output_t *p_aout,
++                       const audio_sample_format_t *fmt,
++                       AudioChannelLayout **inlayoutp, size_t *inlayout_size);
+-- 
+2.54.0 (Apple Git-157)
+
