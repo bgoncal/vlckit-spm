@@ -6,9 +6,16 @@ on top of those.
 
 ## Who uses it
 
-homeTV (`homeTV Ecosystem/HomeTV`), product `VLCKitSPM`, pinned `exact`. VLC is one of homeTV's
-player engines; a patched build changes playback there, so a new version reaches the app only
-through that repo's own gate.
+homeTV (`homeTV Ecosystem/HomeTV`), product `VLCKitSPM`, following the branch `patched`. VLC is
+one of homeTV's player engines; a patched build changes playback there, so a new commit reaches
+the app only when homeTV's `Package.resolved` is moved to it, through that repo's own gate.
+
+## Where work goes
+
+Bruno, 27 Dec 2026: improvements are committed straight to `patched`, without pull requests,
+and each one is then sent to homeTV's `main`. `main` here stays VideoLAN's releases, unchanged.
+Work on `patched`; when `upstream.env` moves to a new VideoLAN release, do that on `main` and
+merge `main` into `patched`.
 
 ## Where the large files go
 
@@ -33,7 +40,9 @@ MAKE_JOBS=4 nice -n 10 Scripts/build-from-source.sh tvos
 ```
 
 VLCKit's script runs with a bare `PATH` and builds the tools it misses. Set
-`VLC_PATH=/opt/homebrew/bin` to let it use Homebrew's instead.
+`VLC_PATH=/opt/homebrew/bin` to let it use Homebrew's instead. GNU make 4.4 or newer is required
+(`brew install make`, installed here 27 Dec 2026): with macOS's make 3.81 the build dies nine
+minutes in with "read jobs pipe: Resource temporarily unavailable".
 
 ## Releasing
 
@@ -43,8 +52,9 @@ VLCKit's script runs with a bare `PATH` and builds the tools it misses. Set
    also play something with it in homeTV.
 3. Add the version to `CHANGELOG.md` and commit.
 4. `Scripts/release.sh <version>`. It uploads the zip, points `Package.swift` at it, commits,
-   tags and pushes. It needs a clean tree.
-5. Move homeTV's pin in its own repo.
+   tags and pushes the branch you are on. It needs a clean tree.
+5. Move homeTV to the new commit: in its checkout, set the `vlckit-spm` revision in
+   `Package.resolved` to the tip of `patched`, run its gate, push to its `main`.
 
 A release is never replaced. A wrong one is followed by the next number.
 

@@ -7,15 +7,23 @@ repository packages those binaries for SwiftPM, and can also build VLCKit from V
 with the patches kept in `patches/`.
 
 ```swift
-.package(url: "https://github.com/bgoncal/vlckit-spm", exact: "3.7.400")
+.package(url: "https://github.com/bgoncal/vlckit-spm", branch: "patched")
 ```
 
 Product: `VLCKitSPM`. `import VLCKitSPM` gives each platform its own framework: `MobileVLCKit`
 on iOS, `TVVLCKit` on tvOS, `VLCKit` on macOS.
 
-## Versions
+## Branches and versions
 
-The version says which VideoLAN release the binary is, and whether it carries our patches:
+| Branch | What it holds | Who follows it |
+|---|---|---|
+| `patched` | VLCKit with our improvements. Each improvement is committed straight to it, as a patch file plus the binary built from it. | The apps |
+| `main` | VideoLAN's releases, unchanged | Nobody directly; `patched` starts from it |
+
+An app follows `patched` and records the commit it builds with in its own `Package.resolved`, so
+a new improvement reaches the app when that file is moved, not by itself.
+
+Every binary is also a tagged release, and the version says what it is:
 
 | Version | What it is |
 |---|---|
@@ -23,8 +31,7 @@ The version says which VideoLAN release the binary is, and whether it carries ou
 | `3.7.401`, `3.7.402`… | VLCKit 3.7.4 built from source with the patches in `patches/` at that tag |
 | `3.7.500` | VideoLAN's 3.7.5, unchanged, when it exists for every platform |
 
-So the last two digits are ours and everything before them is VideoLAN's. Pin `exact:`. A patched
-build changes how video plays, and should arrive in an app because somebody chose it.
+So the last two digits are ours and everything before them is VideoLAN's.
 
 `CHANGELOG.md` says what each version changed. `manifests/<version>.txt` lists the SHA-256 of every
 framework binary in that release.

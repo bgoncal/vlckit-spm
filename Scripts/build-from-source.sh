@@ -32,6 +32,20 @@ done
 
 wants() { local p; for p in "${platforms[@]}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
 
+# libvlc's build needs GNU make 4.4 or newer. macOS ships 3.81, whose job server breaks under
+# the ninja that libvlc's cmake and meson libraries use ("read jobs pipe: Resource temporarily
+# unavailable"), nine minutes in. VLCKit's script puts $VLC_PATH ahead of /usr/bin, so a folder
+# holding `make` there is enough.
+gnu_make=$(command -v gmake || true)
+[ -n "$gnu_make" ] || die "GNU make 4.4+ is needed: brew install make"
+make_version=$("$gnu_make" --version | sed -n '1s/^GNU Make \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+read -r make_major make_minor <<< "$make_version"
+[ "${make_major:-0}" -gt 4 ] || { [ "${make_major:-0}" -eq 4 ] && [ "${make_minor:-0}" -ge 4 ]; } \
+    || die "$gnu_make is too old; GNU make 4.4+ is needed: brew upgrade make"
+mkdir -p "$WORK/tools"
+ln -sf "$gnu_make" "$WORK/tools/make"
+export VLC_PATH="$WORK/tools${VLC_PATH:+:$VLC_PATH}"
+
 source_dir=$WORK/source/VLCKit
 
 say "Checking out VLCKit $VLCKIT_SOURCE_TAG"
