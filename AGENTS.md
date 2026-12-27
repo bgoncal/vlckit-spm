@@ -68,6 +68,15 @@ pins. Leave it that way:
    tags and pushes the branch you are on. It needs a clean tree.
 5. Move homeTV to the new commit: in its checkout, set the `vlckit-spm` revision in
    `Package.resolved` to the tip of `patched`, run its gate, push to its `main`.
+   **Run that gate in its own build folder** (`HOMETV_DERIVED_DATA=/Volumes/NMVe/Builds/hometv-vlckit-dd`,
+   deleted afterwards), not in the folder homeTV's sessions share. The framework's headers carry
+   new dates in every build of ours, Xcode's cached module for them
+   (`SwiftExplicitPrecompiledModules/TVVLCKit-….pcm`) does not notice, and a build that meets the
+   other version's cache fails with "VLCLibrary.h has been modified since the module file was
+   built". With other sessions building the older pin in the same folder, each side breaks the
+   other's next build (27 Dec 2026: two failed gates here, one in another session). Tell the
+   homeTV sessions that are building before you start, and again when it is on `main`: after
+   they rebase, deleting the `*VLCKit-*.pcm` files in their build folder once clears it.
 
 A release is never replaced. A wrong one is followed by the next number.
 
